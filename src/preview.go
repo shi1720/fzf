@@ -382,9 +382,13 @@ func (pane *previewPane) hasPreviewer() bool {
 	return pane.requests != nil
 }
 
+func (pane *previewPane) hasCommand() bool {
+	return pane.opts.command != "" || pane.forced
+}
+
 // A default or one-off preview can run at size zero without a window.
 func (pane *previewPane) shouldRun() bool {
-	if !pane.hasPreviewer() || len(pane.opts.command) == 0 && !pane.forced {
+	if !pane.hasPreviewer() || !pane.hasCommand() {
 		return false
 	}
 	opts := pane.activeOpts
@@ -393,6 +397,33 @@ func (pane *previewPane) shouldRun() bool {
 
 func (pane *previewPane) hasPreviewWindow() bool {
 	return pane.window != nil
+}
+
+func (pane *previewPane) wantsWindow(opts *previewOpts) bool {
+	return pane.hasCommand() && !opts.hidden && opts.size.size > 0
+}
+
+// Position and total size come from --preview-window, even with only preview2.
+func (t *Terminal) previewAreaOpts(opts *previewOpts) *previewOpts {
+	if t.primary.wantsWindow(opts) {
+		return opts
+	}
+	if second := t.secondaryPreview(); second != nil && opts.size.size > 0 && second.wantsWindow(second.activeOpts) {
+		area := *opts
+		area.hidden = false
+		area.border = second.activeOpts.border
+		return &area
+	}
+	return nil
+}
+
+func (t *Terminal) visiblePreview() *previewPane {
+	for _, pane := range t.previews {
+		if pane.hasPreviewWindow() {
+			return pane
+		}
+	}
+	return nil
 }
 
 // An explicit preview can satisfy the next automatic refresh for the same
@@ -490,7 +521,11 @@ func (t *Terminal) createPreviewWindows(y, x, width, height int) {
 			opts.position = position
 			opts.dragSize = 0
 		}
-		if !opts.hidden && opts.size.size > 0 && (opts.command != "" || second.forced) {
+		if second.wantsWindow(opts) {
+			if !first.wantsWindow(first.activeOpts) {
+				second.createWindow(y, x, width, height)
+				return
+			}
 			w1, h1 := first.minimumSize()
 			w2, h2 := second.minimumSize()
 			size := opts.size
@@ -516,16 +551,25 @@ func (pane *previewPane) borderShape() tui.BorderShape {
 	t := pane.term
 	// With two line borders, continue the list separator across the second
 	// pane and join its divider to the separator.
-	if pane != &t.primary && pane.activeOpts.border == tui.BorderLine && t.primary.activeOpts.border == tui.BorderLine {
-		switch t.primary.activeOpts.Border(t.layout) {
-		case tui.BorderLeft:
-			return tui.BorderJoinLeft
-		case tui.BorderRight:
-			return tui.BorderJoinRight
-		case tui.BorderTop:
-			return tui.BorderJoinTop
-		case tui.BorderBottom:
-			return tui.BorderJoinBottom
+	if pane != &t.primary && pane.activeOpts.border == tui.BorderLine {
+		primary := t.primary.activeOpts
+		if !t.primary.wantsWindow(primary) || primary.border == tui.BorderLine {
+			area := *primary
+			area.border = tui.BorderLine
+			shape := area.Border(t.layout)
+			if !t.primary.wantsWindow(primary) {
+				return shape
+			}
+			switch shape {
+			case tui.BorderLeft:
+				return tui.BorderJoinLeft
+			case tui.BorderRight:
+				return tui.BorderJoinRight
+			case tui.BorderTop:
+				return tui.BorderJoinTop
+			case tui.BorderBottom:
+				return tui.BorderJoinBottom
+			}
 		}
 	}
 	return pane.activeOpts.Border(t.layout)
@@ -570,6 +614,7 @@ type previewDrag struct {
 	y, size  int
 	position windowPosition
 	area     [2]int
+	split    bool
 }
 
 type previewDragKind int
@@ -599,7 +644,8 @@ func (pane *previewPane) dragSize() int {
 }
 
 func (t *Terminal) beginPreviewDrag(y, x int) previewDrag {
-	if !t.primary.hasPreviewWindow() {
+	first := t.visiblePreview()
+	if first == nil {
 		return previewDrag{}
 	}
 	for _, pane := range t.previews {
@@ -614,19 +660,27 @@ func (t *Terminal) beginPreviewDrag(y, x int) previewDrag {
 			return previewDrag{pane: pane, kind: dragScrollbar}
 		}
 	}
-	border := func(pane *previewPane) previewDrag {
-		return previewDrag{pane: pane, kind: dragBorder, position: t.primary.dragPosition(), area: [2]int{t.areaColumns, t.areaLines}, size: pane.dragSize()}
+	border := func(pane *previewPane, split bool) previewDrag {
+		position := t.primary.dragPosition()
+		size := pane.window.Width()
+		if split {
+			size = pane.dragSize()
+		} else if position == posUp || position == posDown {
+			size = pane.window.Height()
+		}
+		return previewDrag{pane: pane, kind: dragBorder, position: position, area: [2]int{t.areaColumns, t.areaLines}, size: size, split: split}
 	}
 	// Either edge of the internal divider resizes the secondary preview.
-	inX, inY := t.primary.border.EncloseX(x), t.primary.border.EncloseY(y)
-	if second := t.secondaryPreview(); second != nil && second.hasPreviewWindow() {
+	b := first.border
+	inX, inY := b.EncloseX(x), b.EncloseY(y)
+	if second := t.secondaryPreview(); first == &t.primary && second != nil && second.hasPreviewWindow() {
 		b := second.border
 		if second.dragPosition() == posDown {
 			if inX && (y == b.Top() || y == b.Top()-1) {
-				return border(second)
+				return border(second, true)
 			}
 		} else if inY && (x == b.Left() || x == b.Left()-1) {
-			return border(second)
+			return border(second, true)
 		}
 		inX, inY = inX || b.EncloseX(x), inY || b.EncloseY(y)
 	}
@@ -635,16 +689,16 @@ func (t *Terminal) beginPreviewDrag(y, x int) previewDrag {
 	var hit bool
 	switch t.primary.dragPosition() {
 	case posUp:
-		hit = inX && (y == t.primary.border.Top()+t.primary.border.Height()-1 || t.listBorderShape.HasTop() && y == t.wborder.Top())
+		hit = inX && (y == b.Top()+b.Height()-1 || t.listBorderShape.HasTop() && y == t.wborder.Top())
 	case posDown:
-		hit = inX && (y == t.primary.border.Top() || t.listBorderShape.HasBottom() && y == t.wborder.Top()+t.wborder.Height()-1)
+		hit = inX && (y == b.Top() || t.listBorderShape.HasBottom() && y == t.wborder.Top()+t.wborder.Height()-1)
 	case posLeft:
-		hit = inY && (x == t.primary.border.Left()+t.primary.border.Width()-1 || t.listBorderShape.HasLeft() && x == t.wborder.Left())
+		hit = inY && (x == b.Left()+b.Width()-1 || t.listBorderShape.HasLeft() && x == t.wborder.Left())
 	case posRight:
-		hit = inY && (x == t.primary.border.Left() || t.listBorderShape.HasRight() && x == t.wborder.Left()+t.wborder.Width()-1)
+		hit = inY && (x == b.Left() || t.listBorderShape.HasRight() && x == t.wborder.Left()+t.wborder.Width()-1)
 	}
 	if hit {
-		return border(&t.primary)
+		return border(first, false)
 	}
 	return previewDrag{}
 }

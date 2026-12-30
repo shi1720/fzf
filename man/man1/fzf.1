@@ -1160,7 +1160,7 @@ e.g.
 .BI "\-\-preview2=" "COMMAND"
 Run a second preview command alongside \fB\-\-preview\fR. The commands run
 independently and share the space allocated by \fB\-\-preview\-window\fR.
-The secondary preview requires a visible primary preview window.
+The secondary preview takes the entire preview area when shown on its own.
 
 If the preview is on the left or right, the secondary window sits below the
 primary one. With \fBup\fR, \fBdown\fR, or \fBnext\fR, it sits to the right.
@@ -1188,7 +1188,7 @@ commit history in the bottom 30%,
 .fi
 
 Use \fBhidden\fR to start with the secondary preview disabled. A size of 0
-runs the command in the background while the primary window is visible.
+runs the command in the background when the preview area has nonzero size.
 .TP
 .BI "\-\-preview2\-border" [=STYLE]
 .TQ
@@ -2539,9 +2539,9 @@ with \fBpreview2\fR in the action name, for example \fBpreview2(...)\fR,
 under the pointer.
 
 \fBshow\-preview\fR, \fBhide\-preview\fR, and \fBtoggle\-preview\fR control
-the whole preview area. \fBshow\-preview2\fR, \fBhide\-preview2\fR, and
-\fBtoggle\-preview2\fR control only the secondary preview. If the primary
-window is hidden, fzf remembers the secondary setting for when it reopens.
+the primary preview. \fBshow\-preview2\fR, \fBhide\-preview2\fR, and
+\fBtoggle\-preview2\fR control the secondary preview. To hide both panes,
+bind \fBhide\-preview+hide\-preview2\fR.
 
 .nf
     \fBseq 100 | fzf \-\-preview 'echo {}' \-\-preview2 'seq {}' \\

@@ -1655,6 +1655,11 @@ func (t *Terminal) MaxFitAndPad() (int, int) {
 func (t *Terminal) adaptiveHeight(items, limit int) int {
 	width := t.tui.MaxX()
 	heightFor := func(opts *previewOpts) int {
+		if opts != nil {
+			if area := t.previewAreaOpts(opts); area != nil {
+				opts = area
+			}
+		}
 		// Use the initial item count for both the content and the margins.
 		// Otherwise a redraw after a reload can change the adaptive height.
 		layout := t.fitLayout(width, limit, opts, t.inputHeight(opts), items > 0)
@@ -2604,13 +2609,13 @@ func (t *Terminal) windowLayout(width, height int, withPreview bool) (*previewOp
 		layout := t.fitLayout(width, height, opts, t.inputHeight(nil), true)
 		if size, _ := t.computePreviewSize(opts, opts.size, layout); size < opts.threshold {
 			opts = opts.alternative
-		} else if !opts.hidden && reserveListRow {
+		} else if t.primary.wantsWindow(opts) && reserveListRow {
 			return opts, layout
 		}
 	}
 	var preview *previewOpts
-	if withPreview && !opts.hidden {
-		preview = opts
+	if withPreview {
+		preview = t.previewAreaOpts(opts)
 	}
 	return opts, t.fitLayout(width, height, preview, t.inputHeight(opts), reserveListRow)
 }
@@ -3076,14 +3081,14 @@ func (t *Terminal) resizeWindows(changing *previewPane, redrawBorder bool) {
 	}
 	t.primary.activeOpts = opts
 	if needPreview || t.primary.forced {
-		if opts.size.size > 0 && !opts.hidden {
+		if area := t.previewAreaOpts(opts); area != nil {
 			size := opts.size
 			if opts.dragSize > 0 {
 				size = sizeSpec{float64(opts.dragSize), false}
 			}
-			previewSize, minimum := t.computePreviewSize(opts, size, layout)
+			previewSize, minimum := t.computePreviewSize(area, size, layout)
 			if opts.aboveOrBelow() {
-				listStickToRight = listStickToRight && !opts.Border(t.layout).HasRight()
+				listStickToRight = listStickToRight && !area.Border(t.layout).HasRight()
 				if listStickToRight {
 					innerWidth++
 					width++
@@ -3148,7 +3153,7 @@ func (t *Terminal) resizeWindows(changing *previewPane, redrawBorder bool) {
 					//  fzf --preview 'seq 500' --preview-window border-left --border
 					//  fzf --preview 'seq 500' --preview-window border-left --border --list-border
 					//  fzf --preview 'seq 500' --preview-window border-left --border --input-border
-					listStickToRight = t.borderShape.HasRight() && !opts.Border(t.layout).HasRight()
+					listStickToRight = t.borderShape.HasRight() && !area.Border(t.layout).HasRight()
 					if listStickToRight {
 						innerWidth++
 						width++
@@ -3173,7 +3178,7 @@ func (t *Terminal) resizeWindows(changing *previewPane, redrawBorder bool) {
 	}
 	if second != nil {
 		wasActive := second.active
-		second.active = t.primary.hasPreviewWindow() && second.shouldRun()
+		second.active = opts.size.size > 0 && second.shouldRun()
 		switch {
 		case !second.active:
 			// A one-off command has no default to run on reopening.
@@ -3351,7 +3356,7 @@ func (t *Terminal) resizeWindows(changing *previewPane, redrawBorder bool) {
 
 	// Clear just the one-column gap beside a left preview, using each
 	// section's background. Each pane draws its own right edge.
-	if t.primary.hasPreviewWindow() && opts.position == posLeft && !hasListBorder {
+	if t.visiblePreview() != nil && opts.position == posLeft && !hasListBorder {
 		for _, w := range []tui.Window{t.window, t.headerBorder, t.headerLinesBorder, t.footerBorder, t.inputBorder} {
 			if w == nil {
 				continue
@@ -6330,11 +6335,12 @@ func (t *Terminal) executeCommand(template string, forcePlus bool, background bo
 
 func (t *Terminal) needPreviewWindow() bool {
 	// A zero-sized alternative can give way to the primary layout on resize.
-	return t.primary.hasPreviewer() && len(t.primary.opts.command) > 0 && t.primary.opts.Visible()
+	second := t.secondaryPreview()
+	return t.primary.opts.Visible() && (t.primary.opts.command != "" || second != nil && second.wantsWindow(second.activeOpts))
 }
 
 func (t *Terminal) hasPreviewWindowOnRight() bool {
-	return t.primary.hasPreviewWindow() && t.primary.activeOpts.position == posRight
+	return t.visiblePreview() != nil && t.primary.activeOpts.position == posRight
 }
 
 func (t *Terminal) currentItem() *Item {
@@ -7412,9 +7418,9 @@ func (t *Terminal) Loop() error {
 						return false
 					}
 					if action.t == actPreview {
-						// In preview(...)+preview2(...), opening the second pane
-						// changes the dimensions exported to the first command.
-						if !action.preview2 && i+1 < len(actions) && actions[i+1].t == actPreview && actions[i+1].preview2 {
+						// Open both panes before exporting their dimensions when
+						// adjacent preview actions target different panes.
+						if i+1 < len(actions) && actions[i+1].t == actPreview && actions[i+1].preview2 != action.preview2 {
 							continue
 						}
 						for _, pane := range t.previews {
@@ -7585,19 +7591,15 @@ func (t *Terminal) Loop() error {
 				}
 			case actTogglePreview, actShowPreview, actHidePreview:
 				hasDefault := len(pane.opts.command) > 0
-				active := pane.active
-				// The secondary preference survives hiding the entire preview area.
-				if a.preview2 && hasDefault {
-					active = !pane.activeOpts.hidden
-				}
+				visible := pane.active || hasDefault && !pane.activeOpts.hidden
 				var act bool
 				switch a.t {
 				case actShowPreview:
-					act = hasDefault && !active
+					act = hasDefault && !visible
 				case actHidePreview:
-					act = active
+					act = visible
 				case actTogglePreview:
-					act = hasDefault || active
+					act = hasDefault || visible
 				}
 				if act {
 					togglePreview(pane)
@@ -7855,9 +7857,6 @@ func (t *Terminal) Loop() error {
 				t.prompt, t.promptLen = t.parsePrompt(a.a)
 				req(reqPrompt)
 			case actPreview:
-				if a.preview2 && !t.primary.hasPreviewWindow() {
-					break
-				}
 				if !pane.active {
 					pane.forced = true
 					if a.preview2 {
@@ -7932,8 +7931,12 @@ func (t *Terminal) Loop() error {
 					req(reqList, reqInfo)
 				}
 			case actClose:
-				if t.primary.hasPreviewWindow() {
-					togglePreview(&t.primary)
+				if t.visiblePreview() != nil {
+					for _, pane := range t.previews {
+						if pane.hasPreviewWindow() {
+							togglePreview(pane)
+						}
+					}
 				} else {
 					req(reqQuit)
 				}
@@ -8519,15 +8522,24 @@ func (t *Terminal) Loop() error {
 							break
 						}
 						delta := my - pmy
-						pos := target.dragPosition()
+						pos := drag.position
+						resizeOpts := t.primary.activeOpts
+						if drag.split {
+							pos = target.dragPosition()
+							resizeOpts = target.activeOpts
+						}
 						if pos == posLeft || pos == posRight {
 							delta = mx - pmx
 						}
 						if pos == posRight || pos == posDown {
 							delta = -delta
 						}
-						if size := max(1, drag.size+delta); size != target.dragSize() {
-							target.activeOpts.dragSize = size
+						currentSize := target.window.Width()
+						if pos == posUp || pos == posDown {
+							currentSize = target.window.Height()
+						}
+						if size := max(1, drag.size+delta); size != currentSize {
+							resizeOpts.dragSize = size
 							updatePreviewWindow(nil)
 						}
 					}
